@@ -1,0 +1,904 @@
+import asyncio
+import logging
+import os
+import re
+import time
+from datetime import datetime
+from typing import Any, Literal
+
+import httpx2
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+# Initialize MCPServer
+mcp = MCPServer(
+    "ruckus-one",
+    instructions=(
+        "Reads and changes a live RUCKUS One tenant. Call a write tool without confirm first: "
+        "it changes nothing and returns a preview. Show the user that preview, and pass "
+        "confirm=true only after they approve that exact change."
+    ),
+)
+
+logging.getLogger("httpx2").setLevel(logging.WARNING)
+logging.getLogger("httpcore2").setLevel(logging.WARNING)
+
+# Constants
+REGIONS = {"na": "ruckus.cloud", "eu": "eu.ruckus.cloud", "asia": "asia.ruckus.cloud"}
+V1 = "application/vnd.ruckus.v1+json"  # v1 is the version Ruckus promises to keep
+PAGE_SIZE = 500
+MAX_PAGES = 20
+ACTIVITY_WAIT = 60  # seconds to wait for RUCKUS One to finish a change
+READ_ONLY = ToolAnnotations(read_only_hint=True)
+WRITES = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False)
+
+# The only requests this server may send besides signing in.
+ID = r"[0-9A-Za-z:_-]+"
+# Reads (the POSTs are searches):
+READS = [
+    ("POST", re.compile(r"/venues/query")),
+    ("POST", re.compile(r"/venues/aps/query")),
+    ("POST", re.compile(r"/venues/aps/clients/query")),
+    ("POST", re.compile(r"/venues/switches/query")),
+    ("POST", re.compile(r"/venues/switches/clients/query")),
+    ("POST", re.compile(r"/venues/switches/switchPorts/query")),
+    ("POST", re.compile(r"/wifiNetworks/query")),
+    ("GET", re.compile(rf"/wifiNetworks/{ID}")),
+    ("GET", re.compile(rf"/venues/{ID}/switches/{ID}/portSettings")),
+    ("GET", re.compile(rf"/activities/{ID}")),
+]
+# Changes. Nothing here can create or delete anything:
+WRITABLE = [
+    ("PATCH", re.compile(rf"/venues/{ID}/aps/{ID}/systemCommands")),
+    ("PUT", re.compile(rf"/wifiNetworks/{ID}")),
+    ("PUT", re.compile(rf"/venues/{ID}/switches/{ID}/portSettings")),
+]
+REBOOT = {"type": "REBOOT"}  # the same request can also factory reset an AP; never send that
+
+VENUE_FIELDS = [
+    "name", "id", "description", "addressLine", "city", "country", "timeZone",
+    "wifiFirmwareVersion", "isApFirmwareUpToDate", "switchProfileName", "isEnforced",
+]
+AP_FIELDS = [
+    "name", "serialNumber", "macAddress", "model", "status", "statusSeverity",
+    "healthStatus", "venueId", "apGroupId", "networkStatus", "firmwareVersion",
+    "clientCount", "tags", "uptime", "lastSeenTime",
+]
+AP_DETAIL_FIELDS = AP_FIELDS + [
+    "radioStatuses", "lanPortStatuses", "poePort", "poePortStatus", "meshEnabled", "meshRole",
+    "switchSerialNumber", "afcStatus", "supportSecureBoot", "lastUpdatedTime",
+]
+SWITCH_FIELDS = [
+    "name", "id", "serialNumber", "switchMac", "model", "ipAddress", "deviceStatus",
+    "venueName", "venueId", "firmwareVersion", "uptime", "clientCount", "alerts",
+    "numOfPorts", "numOfUnits", "isStack", "syncedSwitchConfig", "operationalWarning",
+]
+SWITCH_DETAIL_FIELDS = SWITCH_FIELDS + [
+    "switchName", "provisionName", "configReady", "configConflict", "cliApplied", "cloudPort",
+    "cpu", "memory", "extIp", "subnetMask", "defaultGateway", "dns", "staticOrDynamic",
+    "poeTotal", "poeFree", "poeUtilization", "stackMembers", "unitSerialNumbers", "tags",
+    "switchGroupLevelOneName", "powerSupplyGroups", "fanGroups", "lastUpdTime",
+]
+PORT_FIELDS = [
+    "switchName", "portIdentifier", "name", "status", "adminStatus", "portSpeed",
+    "portSpeedConfig", "unTaggedVlan", "vlanIds", "poeEnabled", "poeUsed", "neighborName",
+    "neighborMacAddress", "cloudPort", "lagName", "switchPortProfileName", "opticsType",
+    "tags", "switchMac", "switchSerial", "venueId",
+]
+NETWORK_FIELDS = [
+    "name", "id", "ssid", "description", "nwType", "nwSubType", "securityProtocol", "vlan",
+    "clientCount", "apCount", "isEnforced", "venueApGroups",
+]
+CLIENT_SOURCES = {
+    "wireless": ("/venues/aps/clients/query", [
+        "hostname", "alias", "macAddress", "ipAddress", "ipv6Address", "username", "osType",
+        "deviceType", "modelName", "band", "networkInformation", "apInformation",
+        "venueInformation", "radioStatus", "signalStatus", "trafficStatus", "connectedTime",
+    ]),
+    "switch": ("/venues/switches/clients/query", [
+        "clientName", "dhcpClientHostName", "clientDesc", "clientMac", "clientIpv4Addr",
+        "clientIpv6Addr", "clientType", "dhcpClientOsVendorName", "clientVlan", "vlanName",
+        "switchName", "switchPort", "switchId", "clientAuthType", "isRuckusAP", "venueName",
+    ]),
+}
+# What a port update accepts. It takes the whole set, so set_switch_port sends the current
+# values back along with the changed ones.
+PORT_SETTINGS = [
+    "id", "ports", "name", "portSpeed", "poeClass", "poeBudget", "poePriority", "poeEnable",
+    "poeCapability", "portEnable", "portProtected", "dhcpSnoopingTrust", "arpInspectionTrust",
+    "ipv6NdInspectionTrust", "rstpAdminEdgePort", "adminPtToPt", "stpBpduGuard",
+    "stpRootGuard", "ipsg", "lldpEnable", "lldpQos", "taggedVlans", "untaggedVlan",
+    "voiceVlan", "ingressAcl", "egressAcl", "tags", "flexibleAuthenticationEnabled",
+    "authenticationType", "authenticationCustomize", "authenticationProfileId",
+    "changeAuthOrder", "dot1xPortControl", "authDefaultVlan", "restrictedVlan",
+    "criticalVlan", "guestVlan", "authFailAction", "authTimeoutAction",
+    "switchPortProfileId", "portSecurity", "portSecurityMaxEntries", "switchMacAcl",
+    "poeScheduler",
+]
+PortSpeed = Literal[
+    "AUTO", "TEN_M_FULL", "TEN_M_HALF", "ONE_HUNDRED_M_FULL", "ONE_HUNDRED_M_HALF",
+    "ONE_G_FULL", "ONE_G_FULL_MASTER", "ONE_G_FULL_SLAVE", "TWO_POINT_FIVE_G_FULL",
+    "TWO_POINT_FIVE_G_FULL_MASTER", "TWO_POINT_FIVE_G_FULL_SLAVE", "FIVE_G_FULL",
+    "FIVE_G_FULL_MASTER", "FIVE_G_FULL_SLAVE", "TEN_G_FULL", "TEN_G_FULL_MASTER",
+    "TEN_G_FULL_SLAVE", "TWENTY_FIVE_G_FULL", "FORTY_G_FULL", "ONE_HUNDRED_G_FULL", "OPTIC",
+]
+# Read-only fields of a Wi-Fi network, which an update must leave out
+NETWORK_READ_ONLY = {"isEnforced", "isOweMaster", "owePairNetworkId"}
+SECRET = re.compile(r"pass(word|phrase)|secret|wepHexKey|portalKey|sharedKey|privateKey", re.I)
+UNORDERED = {"taggedVlans", "ports"}
+
+
+class RuckusOne:
+    """Minimal RUCKUS One client limited to the READS and WRITABLE requests."""
+
+    def __init__(self) -> None:
+        self.http: httpx2.AsyncClient | None = None
+        self.domain = ""
+        self.token: str | None = None
+        self.expires = 0.0
+        self.login_rejected = False
+        self.lock = asyncio.Lock()
+
+    async def send(self, method: str, url: str, **kwargs: Any) -> httpx2.Response:
+        if self.http is None:
+            region = os.environ.get("R1_REGION", "na").strip().lower() or "na"
+            if region not in REGIONS:
+                raise ToolError("R1_REGION must be na, eu or asia.")
+            self.domain = REGIONS[region]
+            self.http = httpx2.AsyncClient(timeout=30.0, trust_env=False, follow_redirects=False)
+        host = f"https://{self.domain}" if url.startswith("/oauth2/") else f"https://api.{self.domain}"
+        try:
+            return await self.http.request(method, host + url, **kwargs)
+        except httpx2.HTTPError as e:
+            unsure = ""
+            if method in ("PUT", "PATCH"):
+                unsure = " The change may or may not have been made; check before trying again."
+            raise ToolError(f"No answer from RUCKUS One ({type(e).__name__}).{unsure}") from None
+
+    async def sign_in(self, stale: str | None) -> str:
+        async with self.lock:
+            if self.token and self.token != stale and time.monotonic() < self.expires:
+                return self.token
+            if self.login_rejected:
+                raise ToolError(
+                    "RUCKUS One rejected the sign-in earlier. Correct the settings in .env, "
+                    "then restart this server."
+                )
+            tenant, client, secret = (
+                os.environ.get(k, "").strip()
+                for k in ("R1_TENANT_ID", "R1_CLIENT_ID", "R1_CLIENT_SECRET")
+            )
+            if not (tenant and client and secret):
+                raise ToolError(
+                    "R1_TENANT_ID, R1_CLIENT_ID and R1_CLIENT_SECRET must all be set in .env."
+                )
+            if not re.fullmatch(r"[0-9A-Za-z-]+", tenant):
+                raise ToolError("R1_TENANT_ID must be only the ID from the dashboard address.")
+            response = await self.send(
+                "POST", f"/oauth2/token/{tenant}",
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": client,
+                    "client_secret": secret,
+                },
+            )
+            status = response.status_code
+            if status == 429 or status >= 500:
+                raise ToolError(f"RUCKUS One could not sign in just now (HTTP {status}).")
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+            token = data.get("access_token") if isinstance(data, dict) else None
+            if not response.is_success or not token:
+                self.login_rejected = True
+                raise ToolError(
+                    f"RUCKUS One rejected the sign-in (HTTP {status}). Check the client ID, "
+                    "client secret, tenant ID and region in .env, then restart this server."
+                )
+            self.token = token
+            self.expires = time.monotonic() + max(60, int(data.get("expires_in") or 3600) - 60)
+            return token
+
+    async def request(
+        self, allowed: list, method: str, path: str, body: Any = None
+    ) -> httpx2.Response:
+        if not any(method == m and p.fullmatch(path) for m, p in allowed):
+            raise ToolError(f"{method} {path} is not on this server's list of allowed requests.")
+        if path.endswith("/systemCommands") and body != REBOOT:
+            raise ToolError("Reboot is the only AP command this server may send.")
+        token = await self.sign_in(None)
+        response = await self.send(method, path, **self.options(token, body))
+        if response.status_code == 401:
+            token = await self.sign_in(token)
+            response = await self.send(method, path, **self.options(token, body))
+        return response
+
+    @staticmethod
+    def options(token: str, body: Any) -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {token}", "Accept": V1}
+        if body is None:
+            return {"headers": headers}
+        return {"headers": headers | {"Content-Type": V1}, "json": body}
+
+    async def read(self, method: str, path: str, body: Any = None) -> Any:
+        for wait in (1, 2, 4, None):
+            response = await self.request(READS, method, path, body)
+            if response.status_code != 429 or wait is None:
+                break
+            await asyncio.sleep(wait)
+        return check(response)
+
+    async def write(self, method: str, path: str, body: Any) -> str | None:
+        """Send one change, once, and return its request ID if there is one."""
+        data = check(await self.request(WRITABLE, method, path, body))
+        return data.get("requestId") if isinstance(data, dict) else None
+
+    async def query(
+        self, path: str, fields: list[str], filters: dict[str, list[str]] | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Read every page of a search. The flag is False if the page cap cut it short."""
+        rows: list[dict[str, Any]] = []
+        for page in range(1, MAX_PAGES + 1):
+            body: dict[str, Any] = {"fields": fields, "page": page, "pageSize": PAGE_SIZE}
+            if filters:
+                body["filters"] = filters
+            data = await self.read("POST", path, body)
+            if not isinstance(data, dict):
+                raise ToolError("RUCKUS One's answer was not in the expected format.")
+            batch = data.get("data") or []
+            rows += batch
+            total = data.get("totalCount")
+            if not batch or (len(rows) >= total if total is not None else len(batch) < PAGE_SIZE):
+                return rows, True
+        return rows, False
+
+    async def wait_for(self, request_id: str) -> tuple[str, str | None]:
+        """Follow a change until RUCKUS One finishes it. Returns its status and any error."""
+        deadline = time.monotonic() + ACTIVITY_WAIT
+        status, error = "UNKNOWN", None
+        while time.monotonic() < deadline:
+            await asyncio.sleep(2)
+            try:
+                data = await self.read("GET", f"/activities/{request_id}")
+            except ToolError as e:  # the activity can take a moment to appear
+                error = str(e)
+                continue
+            status, error = str(data.get("status") or "UNKNOWN"), None
+            if status not in ("PENDING", "INPROGRESS", "UNKNOWN"):
+                if status != "SUCCESS":
+                    steps = [s.get("error") for s in data.get("steps") or [] if s.get("error")]
+                    error = str(data.get("error") or "; ".join(map(str, steps)) or "no details")
+                break
+        return status, error
+
+
+def check(response: httpx2.Response) -> Any:
+    """Return the JSON body, or None if there is none. Raise a readable error on failure."""
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if response.is_success:
+        return data
+    details = []
+    if isinstance(data, dict):
+        errors = data.get("errors") or data.get("error")
+        for e in errors if isinstance(errors, list) else [errors]:
+            if isinstance(e, dict):
+                details += [str(e[k]) for k in ("code", "message", "reason") if e.get(k)]
+            elif e:
+                details.append(str(e))
+        if data.get("message"):
+            details.append(str(data["message"]))
+    hint = ""
+    if response.status_code == 403:
+        hint = " The application token's scope may not allow this."
+    raise ToolError(
+        f"RUCKUS One answered HTTP {response.status_code}: "
+        f"{': '.join(details) or 'no details'}.{hint}"
+    )
+
+
+def hide_secrets(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: "(hidden)" if SECRET.search(k) and isinstance(v, str) and v else hide_secrets(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [hide_secrets(v) for v in value]
+    return value
+
+
+def without_nulls(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: without_nulls(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [without_nulls(v) for v in value]
+    return value
+
+
+def tidy(row: dict[str, Any], fields: list[str] | None = None) -> dict[str, Any]:
+    """Keep the useful fields, drop empty ones, and make millisecond timestamps readable."""
+    out = {}
+    for key in fields or row:
+        value = without_nulls(row.get(key))
+        if value is None or value in ("", [], {}):
+            continue
+        if key.lower().endswith("time") and re.fullmatch(r"\d{13}", str(value)):
+            when = datetime.fromtimestamp(int(value) / 1000).astimezone()
+            value = when.isoformat(timespec="seconds")
+        out[key] = value
+    return hide_secrets(out)
+
+
+def text_of(value: Any) -> str:
+    if isinstance(value, dict):
+        return " ".join(text_of(v) for v in value.values())
+    if isinstance(value, list):
+        return " ".join(text_of(v) for v in value)
+    return "" if value is None else str(value)
+
+
+def matches(row: dict[str, Any], search: str | None) -> bool:
+    return not search or any(search.lower() in text_of(v).lower() for v in row.values())
+
+
+def result(
+    rows: list[dict], complete: bool, matched: list[dict], fields: list[str], limit: int
+) -> dict[str, Any]:
+    shown = [tidy(r, fields) for r in matched[: max(1, limit)]]
+    out: dict[str, Any] = {"total": len(rows), "matched": len(matched), "returned": len(shown)}
+    if not complete:
+        out["warning"] = f"Only the first {len(rows)} records were read; counts are partial."
+    out["items"] = shown
+    return out
+
+
+def count_by(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for row in rows:
+        value = str(row.get(key) or "Unknown")
+        counts[value] = counts.get(value, 0) + 1
+    return counts
+
+
+def ap_online(ap: dict[str, Any]) -> bool:
+    # Statuses look like 2_00_Operational; the first digit is the severity group
+    return str(ap.get("status") or "").startswith("2_")
+
+
+def switch_online(switch: dict[str, Any]) -> bool:
+    return str(switch.get("deviceStatus") or "").upper() == "ONLINE"
+
+
+def flatten(value: Any, prefix: str = "") -> dict[str, Any]:
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            out |= flatten(item, f"{prefix}{key}.")
+        return out
+    return {prefix[:-1]: value}
+
+
+def changes(before: dict[str, Any], after: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Name every setting that differs, without showing passphrases."""
+    old, new = flatten(before), flatten(after)
+    out = {}
+    for key in sorted(old.keys() | new.keys()):
+        last = key.rsplit(".", 1)[-1]
+        a, b = old.get(key), new.get(key)
+        if last in UNORDERED:
+            a, b = (sorted(map(str, v)) if isinstance(v, list) else v for v in (a, b))
+        # Treat missing, null and empty as the same
+        a, b = (None if v in ("", [], {}, "__NULL") else v for v in (a, b))
+        if a == b:
+            continue
+        out[key] = {"to": "(new passphrase)"} if SECRET.search(last) else {"from": a, "to": b}
+    return out
+
+
+def overlay(base: dict[str, Any], change: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for key, value in change.items():
+        old = out.get(key)
+        both = isinstance(value, dict) and isinstance(old, dict)
+        out[key] = overlay(old, value) if both else value
+    return out
+
+
+r1 = RuckusOne()
+
+
+async def venue_names() -> dict[str, str]:
+    rows, _ = await r1.query("/venues/query", ["id", "name"])
+    return {str(r.get("id")): str(r.get("name")) for r in rows}
+
+
+async def apply_change(
+    target: dict[str, Any], path: str, body: dict[str, Any], before: dict[str, Any],
+    expected: dict[str, Any], read_back: Any, confirm: bool, warnings: list[str],
+) -> dict[str, Any]:
+    """Preview a settings change, or make it, wait for it and read the settings back."""
+    planned = changes(before, expected)
+    out: dict[str, Any] = {"target": target, "changes": planned}
+    if warnings:
+        out["warnings"] = warnings
+    if not planned:
+        return {"result": "Nothing to change: these settings are already in place.", **out}
+    if not confirm:
+        return {"result": "PREVIEW ONLY. Nothing was changed.", **out}
+    request_id = await r1.write("PUT", path, body)
+    if request_id:
+        status, error = await r1.wait_for(request_id)
+        out["request_status"] = status
+        if status in ("FAIL", "CANCELLED", "PARTIAL_SUCCESS"):
+            out["error"] = error
+    try:
+        after = await read_back()
+    except ToolError as e:
+        return {"result": f"RUCKUS One accepted the change, but reading it back failed: {e}",
+                **out}
+    wrong = sorted(k for k in changes(after, expected) if k in planned)
+    other = {k: v for k, v in changes(expected, after).items() if k not in planned}
+    if out.get("error"):
+        out["result"] = "RUCKUS One reported a problem with the change."
+    elif wrong:
+        out["result"] = "RUCKUS One accepted the change but does not show all of it yet."
+    else:
+        out["result"] = "Changed, and RUCKUS One now shows the new settings."
+    if wrong:
+        out["not_applied"] = wrong
+    if other:
+        out["other_settings_that_changed"] = other
+    return hide_secrets(out)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_venues(search: str | None = None, limit: int = 100) -> dict[str, Any]:
+    """List venues, the sites that hold APs and switches.
+
+    Args:
+        search: Text to find in any returned field, such as a name or city
+        limit: Most venues to return; "matched" always gives the full number
+    """
+    rows, complete = await r1.query("/venues/query", VENUE_FIELDS)
+    return result(rows, complete, [r for r in rows if matches(r, search)], VENUE_FIELDS, limit)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_aps(
+    status: Literal["online", "offline", "all"] = "all",
+    search: str | None = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """List access points and their status, with counts by status for all APs.
+
+    Args:
+        status: Which APs to list. "offline" is every AP that is not operational, including
+            ones that were never set up.
+        search: Text to find in any returned field, such as a name, serial, MAC, IP or venue
+        limit: Most APs to return; "matched" always gives the full number
+    """
+    rows, complete = await r1.query("/venues/aps/query", AP_FIELDS)
+    venues = await venue_names() if rows else {}
+    for row in rows:
+        row["venueName"] = venues.get(str(row.get("venueId")))
+    matched = [
+        r for r in rows
+        if (status == "all" or ap_online(r) == (status == "online")) and matches(r, search)
+    ]
+    fields = ["name", "venueName", *AP_FIELDS[1:]]
+    return {"status_counts": count_by(rows, "status"),
+            **result(rows, complete, matched, fields, limit)}
+
+
+async def find_ap(serial_number: str) -> dict[str, Any]:
+    serial = serial_number.strip()
+    rows, _ = await r1.query("/venues/aps/query", AP_DETAIL_FIELDS, {"serialNumber": [serial]})
+    found = [r for r in rows if str(r.get("serialNumber") or "").upper() == serial.upper()]
+    if len(found) != 1:
+        raise ToolError(f"No AP has serial number {serial}. Use serialNumber from list_aps.")
+    found[0]["venueName"] = (await venue_names()).get(str(found[0].get("venueId")))
+    return found[0]
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_ap(serial_number: str) -> dict[str, Any]:
+    """Get the detailed status of one access point, including its radios and LAN ports.
+
+    Args:
+        serial_number: serialNumber in list_aps
+    """
+    return tidy(await find_ap(serial_number), ["name", "venueName", *AP_DETAIL_FIELDS[1:]])
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_switches(
+    status: Literal["online", "offline", "all"] = "all",
+    search: str | None = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """List ICX switches and their status, with counts by status for all switches.
+
+    Args:
+        status: Which switches to list. "offline" is every switch that is not online.
+        search: Text to find in any returned field, such as a name, serial, IP or venue
+        limit: Most switches to return; "matched" always gives the full number
+    """
+    rows, complete = await r1.query("/venues/switches/query", SWITCH_FIELDS)
+    matched = [
+        r for r in rows
+        if (status == "all" or switch_online(r) == (status == "online")) and matches(r, search)
+    ]
+    return {"status_counts": count_by(rows, "deviceStatus"),
+            **result(rows, complete, matched, SWITCH_FIELDS, limit)}
+
+
+async def find_switch(switch_id: str) -> dict[str, Any]:
+    wanted = switch_id.strip().upper()
+    rows, _ = await r1.query("/venues/switches/query", SWITCH_DETAIL_FIELDS)
+    found = [r for r in rows if str(r.get("id") or "").upper() == wanted]
+    if len(found) != 1:
+        raise ToolError(f"No switch has id {switch_id}. Use id from list_switches.")
+    return found[0]
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_switch(switch_id: str) -> dict[str, Any]:
+    """Get the detailed status of one ICX switch.
+
+    Args:
+        switch_id: The switch's id (id in list_switches)
+    """
+    return tidy(await find_switch(switch_id), SWITCH_DETAIL_FIELDS)
+
+
+def on_switch(port: dict[str, Any], switch: dict[str, Any]) -> bool:
+    serials = [switch.get("serialNumber"), *str(switch.get("unitSerialNumbers") or "").split(",")]
+    macs = {str(v).upper() for v in (switch.get("switchMac"), switch.get("id")) if v}
+    return (
+        str(port.get("switchMac") or "").upper() in macs
+        or str(port.get("switchSerial") or "").strip() in {str(s).strip() for s in serials if s}
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_switch_ports(
+    switch_id: str | None = None, search: str | None = None, limit: int = 100
+) -> dict[str, Any]:
+    """List ICX switch ports with link status, VLANs, PoE and neighbor.
+
+    Args:
+        switch_id: Only ports of this switch (id in list_switches)
+        search: Text to find in any returned field, such as a port, VLAN or neighbor
+        limit: Most ports to return; "matched" always gives the full number
+    """
+    switch = await find_switch(switch_id) if switch_id else None
+    rows, complete = await r1.query("/venues/switches/switchPorts/query", PORT_FIELDS)
+    if switch:
+        rows = [r for r in rows if on_switch(r, switch)]
+    return result(rows, complete, [r for r in rows if matches(r, search)], PORT_FIELDS, limit)
+
+
+async def find_port(switch: dict[str, Any], port: str) -> dict[str, Any]:
+    """Return the current settings of one port."""
+    path = f"/venues/{switch['venueId']}/switches/{switch['id']}/portSettings"
+    rows = await r1.read("GET", path)
+    found = [
+        r for r in rows or [] if port in (r.get("ports") or []) or port == r.get("port")
+    ]
+    if len(found) != 1:
+        raise ToolError(
+            f"Found {len(found)} ports {port} on this switch. Use portIdentifier from "
+            "list_switch_ports, such as 1/1/8."
+        )
+    return found[0]
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_switch_port(switch_id: str, port: str) -> dict[str, Any]:
+    """Get the configured settings of one switch port.
+
+    Args:
+        switch_id: The switch's id (id in list_switches)
+        port: Port in unit/slot/port form, such as 1/1/8
+    """
+    return tidy(await find_port(await find_switch(switch_id), port.strip()))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_clients(
+    connection: Literal["wireless", "switch"] = "wireless",
+    search: str | None = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """List client devices.
+
+    Args:
+        connection: "wireless" for Wi-Fi clients, "switch" for devices on ICX switch ports
+        search: Text to find in any returned field, such as a hostname, MAC, IP, SSID, AP
+            name or switch name
+        limit: Most clients to return; "matched" always gives the full number
+    """
+    path, fields = CLIENT_SOURCES[connection]
+    rows, complete = await r1.query(path, fields)
+    return result(rows, complete, [r for r in rows if matches(r, search)], fields, limit)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_wifi_networks(search: str | None = None, limit: int = 100) -> dict[str, Any]:
+    """List Wi-Fi networks and the venues they are active in.
+
+    Args:
+        search: Text to find in any returned field, such as a name, SSID or venue
+        limit: Most networks to return; "matched" always gives the full number
+    """
+    rows, complete = await r1.query("/wifiNetworks/query", NETWORK_FIELDS)
+    venues = await venue_names() if rows else {}
+    for row in rows:
+        ids = [str(g.get("venueId")) for g in row.pop("venueApGroups", None) or []]
+        row["venues"] = sorted({venues.get(i, i) for i in ids})
+    fields = [*NETWORK_FIELDS[:-1], "venues"]
+    return result(rows, complete, [r for r in rows if matches(r, search)], fields, limit)
+
+
+def network_path(network_id: str) -> str:
+    return f"/wifiNetworks/{network_id.strip()}"
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_wifi_network(network_id: str) -> dict[str, Any]:
+    """Get all settings of one Wi-Fi network. Passphrases are hidden.
+
+    Args:
+        network_id: id in list_wifi_networks
+    """
+    return hide_secrets(without_nulls(await r1.read("GET", network_path(network_id))))
+
+
+@mcp.tool(annotations=WRITES)
+async def reboot_ap(serial_number: str, confirm: bool = False) -> dict[str, Any]:
+    """Reboot one access point. Its clients lose Wi-Fi until it is back, usually minutes.
+
+    Args:
+        serial_number: serialNumber in list_aps
+        confirm: Leave false to see which AP this is and how many clients it has. Set true to
+            reboot it, only after the user approved this AP.
+    """
+    ap = await find_ap(serial_number)
+    keep = ["name", "serialNumber", "macAddress", "model", "venueName", "status", "clientCount"]
+    out = {"target": tidy(ap, keep)}
+    if not ap_online(ap):
+        raise ToolError(
+            f"{ap.get('name') or serial_number} has status {ap.get('status')}, so it can't be "
+            "rebooted from RUCKUS One."
+        )
+    if not confirm:
+        return {"result": "PREVIEW ONLY. The AP was not rebooted.", **out}
+    path = f"/venues/{ap['venueId']}/aps/{ap['serialNumber']}/systemCommands"
+    await r1.write("PATCH", path, REBOOT)
+    return {"result": "RUCKUS One accepted the reboot. Check list_aps in a few minutes.", **out}
+
+
+@mcp.tool(annotations=WRITES)
+async def update_wifi_network(
+    network_id: str,
+    name: str | None = None,
+    ssid: str | None = None,
+    description: str | None = None,
+    enabled: bool | None = None,
+    vlan: int | None = None,
+    passphrase: str | None = None,
+    hide_ssid: bool | None = None,
+    client_isolation: bool | None = None,
+    max_clients_per_radio: int | None = None,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """Change settings of one Wi-Fi network. Settings you leave out stay as they are.
+
+    The change applies in every venue that uses the network, and can briefly disconnect its
+    clients.
+
+    Args:
+        network_id: id in list_wifi_networks
+        name: New name in RUCKUS One, 2 to 32 characters
+        ssid: New network name that devices see, 2 to 32 characters
+        description: New description, up to 256 characters; "" clears it
+        enabled: Whether the network is on
+        vlan: New VLAN, 1 to 4094
+        passphrase: New Wi-Fi password, 8 to 63 characters. For a WPA2/WPA3 mixed network, it
+            sets both passwords.
+        hide_ssid: Whether to stop broadcasting the network name
+        client_isolation: Whether to stop clients from reaching each other
+        max_clients_per_radio: 1 to 512
+        confirm: Leave false for a preview of the change. Set true to make it, only after the
+            user approved that preview.
+    """
+    path = network_path(network_id)
+    before = await r1.read("GET", path)
+    if not isinstance(before, dict) or not isinstance(before.get("wlan"), dict):
+        raise ToolError("RUCKUS One's answer did not include this network's settings.")
+    if before.get("isEnforced"):
+        raise ToolError("This network is enforced by a template, so it can't be changed here.")
+    security = before["wlan"].get("wlanSecurity")
+    top: dict[str, Any] = {}
+    wlan: dict[str, Any] = {}
+    advanced: dict[str, Any] = {}
+    warnings = []
+    for key, value, part in (("name", name, top), ("ssid", ssid, wlan)):
+        if value is not None:
+            if not 2 <= len(value.encode()) <= 32 or value != value.strip() or "`" in value:
+                raise ToolError(f"{key} must be 2 to 32 characters, with no spaces at the ends.")
+            part[key] = value
+    if ssid is not None:
+        warnings.append("Devices must join the network again under its new name.")
+    if description is not None:
+        if len(description) > 256:
+            raise ToolError("description can have at most 256 characters.")
+        top["description"] = description
+    if enabled is not None:
+        wlan["enabled"] = enabled
+        if not enabled:
+            warnings.append("Every client of this network will be disconnected.")
+    if vlan is not None:
+        if not 1 <= vlan <= 4094:
+            raise ToolError("vlan must be 1 to 4094.")
+        wlan["vlanId"] = vlan
+        warnings.append("Clients lose access if the switches don't carry the new VLAN.")
+    if passphrase is not None:
+        keys = {
+            "WPAPersonal": ["passphrase"], "WPA2Personal": ["passphrase"],
+            "WPA23Mixed": ["passphrase", "saePassphrase"], "WPA3": ["saePassphrase"],
+        }.get(str(security))
+        if before.get("type") not in ("psk", "guest") or not keys:
+            raise ToolError("This network does not use a shared Wi-Fi password.")
+        if not re.fullmatch(r"[!-~][ -~]{6,61}[!-~]", passphrase) or re.search(r"`|\$\(", passphrase):
+            raise ToolError("passphrase must be 8 to 63 plain characters, without ` or $(.")
+        wlan |= {key: passphrase for key in keys}
+        warnings.append("Every device must be given the new password to reconnect.")
+    if hide_ssid is not None:
+        advanced["hideSsid"] = hide_ssid
+    if client_isolation is not None:
+        advanced["clientIsolation"] = client_isolation
+        if client_isolation:
+            warnings.append("Clients will no longer reach local devices such as printers.")
+    if max_clients_per_radio is not None:
+        if not 1 <= max_clients_per_radio <= 512:
+            raise ToolError("max_clients_per_radio must be 1 to 512.")
+        advanced["maxClientsOnWlanPerRadio"] = max_clients_per_radio
+    if advanced:
+        wlan["advancedCustomization"] = advanced
+    if wlan:
+        top["wlan"] = wlan
+    if not top:
+        raise ToolError("Give at least one setting to change.")
+    expected = overlay(before, top)
+    # An update replaces every setting, so never send one that would drop the password
+    needed = {
+        "WPAPersonal": ["passphrase"], "WPA2Personal": ["passphrase"],
+        "WPA23Mixed": ["passphrase", "saePassphrase"], "WPA3": ["saePassphrase"],
+    }.get(str(security), []) if before.get("type") == "psk" else []
+    for key in needed:
+        value = expected["wlan"].get(key)
+        if not value or set(str(value)) == {"*"}:
+            raise ToolError(
+                "RUCKUS One did not return this network's current password, so changing other "
+                "settings could erase it. Include passphrase in the change, or edit the "
+                "network in the dashboard."
+            )
+    rows, _ = await r1.query("/wifiNetworks/query", NETWORK_FIELDS)
+    row = next((r for r in rows if r.get("id") == network_id.strip()), {})
+    venues = await venue_names()
+    used = {str(g.get("venueId")) for g in row.get("venueApGroups") or []}
+    target = {
+        "name": before.get("name"), "ssid": before["wlan"].get("ssid"), "id": network_id.strip(),
+        "type": before.get("type"), "clientCount": row.get("clientCount"),
+        "venues": sorted(venues.get(i, i) for i in used),
+    }
+    body = {k: v for k, v in without_nulls(expected).items() if k not in NETWORK_READ_ONLY}
+
+    async def read_back() -> dict[str, Any]:
+        return await r1.read("GET", path)
+
+    return await apply_change(
+        target, path, body, before, expected, read_back, confirm, warnings
+    )
+
+
+@mcp.tool(annotations=WRITES)
+async def set_switch_port(
+    switch_id: str,
+    port: str,
+    name: str | None = None,
+    enabled: bool | None = None,
+    poe_enabled: bool | None = None,
+    untagged_vlan: int | None = None,
+    tagged_vlans: list[int] | None = None,
+    speed: PortSpeed | None = None,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """Change settings of one ICX switch port. Settings you leave out stay as they are.
+
+    Args:
+        switch_id: The switch's id (id in list_switches)
+        port: Port in unit/slot/port form, such as 1/1/8
+        name: New port name; "" clears it
+        enabled: Whether the port is on
+        poe_enabled: Whether the port supplies power. Turning it off and on again restarts a
+            device it powers.
+        untagged_vlan: The port's untagged VLAN, 1 to 4094. 0 removes it.
+        tagged_vlans: The complete list of tagged VLANs. It replaces the current list, and []
+            removes them all.
+        speed: Port speed and duplex
+        confirm: Leave false for a preview of the change, with what is connected to the port.
+            Set true to make it, only after the user approved that preview.
+    """
+    port = port.strip()
+    switch = await find_switch(switch_id)
+    before = await find_port(switch, port)
+    if len(before.get("ports") or [port]) != 1:
+        raise ToolError("RUCKUS One returned these settings for several ports at once.")
+    change: dict[str, Any] = {}
+    if name is not None:
+        change["name"] = name
+    if enabled is not None:
+        change["portEnable"] = enabled
+    if poe_enabled is not None:
+        if before.get("poeCapability") is False:
+            raise ToolError(f"Port {port} does not support PoE.")
+        change["poeEnable"] = poe_enabled
+    if untagged_vlan is not None:
+        if not 0 <= untagged_vlan <= 4094:
+            raise ToolError("untagged_vlan must be 1 to 4094, or 0 to remove it.")
+        change["untaggedVlan"] = str(untagged_vlan) if untagged_vlan else ""
+    if tagged_vlans is not None:
+        if any(not 1 <= v <= 4094 for v in tagged_vlans):
+            raise ToolError("Every tagged VLAN must be 1 to 4094.")
+        change["taggedVlans"] = [str(v) for v in sorted(set(tagged_vlans))]
+    if speed is not None:
+        change["portSpeed"] = speed
+    if not change:
+        raise ToolError("Give at least one setting to change.")
+    expected = overlay(before, change)
+    untagged = expected.get("untaggedVlan")
+    if untagged and str(untagged) in map(str, expected.get("taggedVlans") or []):
+        raise ToolError(f"VLAN {untagged} can't be both tagged and untagged on one port.")
+
+    rows, _ = await r1.query("/venues/switches/switchPorts/query", PORT_FIELDS)
+    live = next(
+        (r for r in rows if r.get("portIdentifier") == port and on_switch(r, switch)), {}
+    )
+    target = {
+        "switch": switch.get("name"), "venueName": switch.get("venueName"), "port": port,
+        **tidy(live, ["name", "status", "poeUsed", "neighborName", "neighborMacAddress",
+                      "cloudPort", "lagName"]),
+    }
+    warnings = []
+    risky = set(change) - {"name"}
+    if risky and (live.get("cloudPort") or switch.get("cloudPort") == port):
+        warnings.append(
+            "This port is the switch's link to RUCKUS One. A wrong change can cut the switch off."
+        )
+    if risky and live.get("lagName"):
+        warnings.append(f"This port is part of LAG {live['lagName']}.")
+    if risky and str(live.get("status") or "").lower() == "up":
+        warnings.append("The port is in use; whatever is connected can lose its connection.")
+    if not switch_online(switch):
+        warnings.append(f"The switch is {switch.get('deviceStatus')}, so the change may fail or wait.")
+    body = {k: v for k, v in without_nulls(expected).items() if k in PORT_SETTINGS}
+    body.setdefault("ports", [port])
+
+    async def read_back() -> dict[str, Any]:
+        return await find_port(switch, port)
+
+    path = f"/venues/{switch['venueId']}/switches/{switch['id']}/portSettings"
+    return await apply_change(
+        target, path, body, before, expected, read_back, confirm, warnings
+    )
+
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")
