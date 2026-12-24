@@ -1,9 +1,10 @@
 import asyncio
+import json
 import logging
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 import httpx2
@@ -47,6 +48,7 @@ READS = [
     ("GET", re.compile(rf"/wifiNetworks/{ID}")),
     ("GET", re.compile(rf"/venues/{ID}/switches/{ID}/portSettings")),
     ("GET", re.compile(rf"/activities/{ID}")),
+    ("POST", re.compile(r"/(events|alarms)(/metas)?/query")),
 ]
 # Changes. Nothing here can create or delete anything:
 WRITABLE = [
@@ -102,6 +104,20 @@ CLIENT_SOURCES = {
         "switchName", "switchPort", "switchId", "clientAuthType", "isRuckusAP", "venueName",
     ]),
 }
+EVENT_FIELDS = [
+    "id", "eventId", "name", "message", "event_datetime", "entity_type", "severity",
+    "reason", "detailedDescription", "clientMac", "hostname", "userName", "clientIP",
+    "ipAddress", "ssid", "radio", "receivedSignalStrength", "sessionDuration", "apMac",
+    "macAddress", "serialNumber", "venueId", "portList", "authenticationType",
+]
+ALARM_FIELDS = [
+    "id", "name", "message", "startTime", "clearTime", "entityType", "severity", "reason",
+    "clientMac", "hostname", "ssid", "apMac", "switchMacAddress", "serialNumber", "ipAddress",
+    "venueId",
+]
+# Names that events and alarms refer to only by ID, looked up separately
+RELATED_NAMES = ["venueName", "apName", "networkName", "switchName"]
+Source = Literal["all", "client", "ap", "switch", "network"]
 # What a port update accepts. It takes the whole set, so set_switch_port sends the current
 # values back along with the changed ones.
 PORT_SETTINGS = [
@@ -223,9 +239,11 @@ class RuckusOne:
         return {"headers": headers | {"Content-Type": V1}, "json": body}
 
     async def read(self, method: str, path: str, body: Any = None) -> Any:
+        # The events service answers 500 now and then when it is busy
+        retry = {429, 500} if path.startswith(("/events/", "/alarms/")) else {429}
         for wait in (1, 2, 4, None):
             response = await self.request(READS, method, path, body)
-            if response.status_code != 429 or wait is None:
+            if response.status_code not in retry or wait is None:
                 break
             await asyncio.sleep(wait)
         return check(response)
@@ -236,7 +254,7 @@ class RuckusOne:
         return data.get("requestId") if isinstance(data, dict) else None
 
     async def query(
-        self, path: str, fields: list[str], filters: dict[str, list[str]] | None = None
+        self, path: str, fields: list[str], filters: dict[str, Any] | None = None
     ) -> tuple[list[dict[str, Any]], bool]:
         """Read every page of a search. The flag is False if the page cap cut it short."""
         rows: list[dict[str, Any]] = []
@@ -250,6 +268,11 @@ class RuckusOne:
             batch = data.get("data") or []
             rows += batch
             total = data.get("totalCount")
+            if total is None and path.startswith(("/events/", "/alarms/")):
+                # These searches can fail with an empty page instead of an error
+                raise ToolError(
+                    "RUCKUS One did not run this search. Try again, or use a shorter period."
+                )
             if not batch or (len(rows) >= total if total is not None else len(batch) < PAGE_SIZE):
                 return rows, True
         return rows, False
@@ -643,6 +666,136 @@ async def list_wifi_networks(search: str | None = None, limit: int = 100) -> dic
         row["venues"] = sorted({venues.get(i, i) for i in ids})
     fields = [*NETWORK_FIELDS[:-1], "venues"]
     return result(rows, complete, [r for r in rows if matches(r, search)], fields, limit)
+
+
+def render(row: dict[str, Any]) -> str | None:
+    """Fill in the placeholders of an event or alarm message, such as @@apName."""
+    raw = row.get("message")
+    try:
+        parsed = json.loads(raw)
+        template = parsed["message_template"]
+    except (TypeError, ValueError, KeyError):
+        return raw
+    data = parsed.get("data") if isinstance(parsed.get("data"), dict) else {}
+    client = row.get("hostname") or row.get("userName") or row.get("clientMac")
+
+    def value(match: re.Match) -> str:
+        key = match[1]
+        known = row.get(key) or data.get(key) or (client if key == "clientName" else None)
+        return str(known) if isinstance(known, (str, int, float)) else f"({key} not given)"
+
+    return re.sub(r"(?:@@|%%)(\w+)", value, str(template))
+
+
+def same_text(search: str | None) -> str | None:
+    """Write a full MAC address the way RUCKUS One does, whatever its separators."""
+    digits = re.sub(r"[:.\-]", "", (search or "").strip())
+    if re.fullmatch(r"[0-9A-Fa-f]{12}", digits):
+        return ":".join(digits[i : i + 2] for i in range(0, 12, 2))
+    return search
+
+
+async def with_names(
+    path: str, rows: list[dict[str, Any]], filters: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Add the related names and a readable message to events or alarms."""
+    names: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(rows), 200):
+        ids = [r["id"] for r in rows[start : start + 200]]
+        data = await r1.read(
+            "POST", path, {"fields": RELATED_NAMES, "filters": {"id": ids, **filters}}
+        )
+        names |= {n["id"]: n for n in (data or {}).get("data") or [] if n.get("id")}
+    for row in rows:
+        found = names.get(row["id"], {})
+        # For an AP's events, RUCKUS One gives the AP's serial number as the switch name
+        row |= {
+            k: found[k] for k in RELATED_NAMES
+            if found.get(k) and found[k] != row.get("serialNumber")
+        }
+        row["message"] = render(row)
+    return rows
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_events(
+    source: Source = "all",
+    hours: float = 24,
+    search: str | None = None,
+    severity: list[Literal["Critical", "Major", "Minor", "Warning", "Info"]] | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """List what happened to clients, APs, switches and Wi-Fi networks, newest first.
+
+    Use it to find out why a client could not connect or dropped: look at the client's events,
+    then at its AP's events for the same time.
+
+    Args:
+        source: "client" for connects, disconnects, roaming and failed sign-ins or addresses,
+            "ap" for reboots, disconnects and channel changes, "switch" for ports and status,
+            "network" for changes to Wi-Fi networks. "all" is these four.
+        hours: How far back to look, up to 2160 (90 days)
+        search: Text to find in any returned field, such as a client MAC, hostname, AP name,
+            SSID or venue
+        severity: Only these severities. Many client failures are only Info.
+        limit: Most events to return; "matched" always gives the full number
+    """
+    if not 0 < hours <= 2160:
+        raise ToolError("hours must be more than 0 and at most 2160 (90 days).")
+    now = datetime.now(timezone.utc)
+    period = {
+        "fromTime": (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "toTime": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    sources = ["CLIENT", "AP", "SWITCH", "NETWORK"] if source == "all" else [source.upper()]
+    filters: dict[str, Any] = {"entity_type": sources, **period}
+    if severity:
+        filters["severity"] = severity
+    rows, complete = await r1.query("/events/query", EVENT_FIELDS, filters)
+    shown = max(1, limit)
+    named = await with_names("/events/metas/query", rows if search else rows[:shown], period)
+    matched = [r for r in named if matches(r, same_text(search))] if search else rows
+    for row in matched[:shown]:
+        try:
+            when = datetime.fromisoformat(str(row["event_datetime"])).astimezone()
+            row["time"] = when.isoformat(timespec="seconds")
+        except (KeyError, ValueError):
+            row["time"] = row.get("event_datetime")
+    fields = ["time", "message", "name", "severity", "entity_type", *EVENT_FIELDS[7:],
+              *RELATED_NAMES]
+    fields.remove("venueId")
+    return {"since": period["fromTime"], "event_counts": count_by(matched, "name"),
+            **result(rows, complete, matched, fields, shown)}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_alarms(
+    status: Literal["active", "cleared"] = "active",
+    source: Source = "all",
+    search: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """List alarms, the problems RUCKUS One flags for attention, newest first.
+
+    Clients rarely raise alarms, so use list_events for client problems.
+
+    Args:
+        status: "active" for problems that are still open, "cleared" for past ones
+        source: Only alarms about this kind of thing; "all" is every alarm
+        search: Text to find in any returned field, such as an AP name, serial or venue
+        limit: Most alarms to return; "matched" always gives the full number
+    """
+    kind = {"alarmType": ["new" if status == "active" else "clear"]}
+    rows, complete = await r1.query("/alarms/query", ALARM_FIELDS, kind)
+    if source != "all":
+        rows = [r for r in rows if str(r.get("entityType") or "").upper() == source.upper()]
+    shown = max(1, limit)
+    named = await with_names("/alarms/metas/query", rows if search else rows[:shown], kind)
+    matched = [r for r in named if matches(r, same_text(search))] if search else rows
+    fields = ["startTime", "clearTime", "clearedBy", "message", "name", "severity",
+              "entityType", *ALARM_FIELDS[7:-1], *RELATED_NAMES]
+    return {"severity_counts": count_by(matched, "severity"),
+            **result(rows, complete, matched, fields, shown)}
 
 
 def network_path(network_id: str) -> str:
