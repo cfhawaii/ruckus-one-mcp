@@ -114,10 +114,10 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
 ## What has been tested
 
 - **On a live tenant (North America):** sign-in; lookups of venues, APs, wireless clients,
-  Wi-Fi networks, client, AP and network events, and active alarms; changing a Wi-Fi network's description; and rebooting an AP.
+  Wi-Fi networks, client, AP and network events, and alarms; ping and traceroute from an AP; changing a Wi-Fi
+  network's description; and rebooting an AP.
 - **Only against a simulated RUCKUS One:** everything about switches (including their events and
-  alarms), failed client connections, cleared alarms, ping and traceroute from an AP, and the
-  other Wi-Fi network settings.
+  alarms), failed client connections, and the other Wi-Fi network settings.
 - **Not tested:** the Europe and Asia regions.
 
 ## License
