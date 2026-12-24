@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -56,6 +57,8 @@ WRITABLE = [
     ("PUT", re.compile(rf"/wifiNetworks/{ID}")),
     ("PUT", re.compile(rf"/venues/{ID}/switches/{ID}/portSettings")),
 ]
+# Tests that an AP runs. They send a little traffic but change nothing:
+TESTS = [("PATCH", re.compile(rf"/venues/{ID}/aps/{ID}/diagnosisCommands"))]
 REBOOT = {"type": "REBOOT"}  # the same request can also factory reset an AP; never send that
 
 VENUE_FIELDS = [
@@ -164,11 +167,13 @@ class RuckusOne:
             self.domain = REGIONS[region]
             self.http = httpx2.AsyncClient(timeout=30.0, trust_env=False, follow_redirects=False)
         host = f"https://{self.domain}" if url.startswith("/oauth2/") else f"https://api.{self.domain}"
+        if url.endswith("/diagnosisCommands"):
+            kwargs["timeout"] = 90.0  # the answer comes only when the test is done
         try:
             return await self.http.request(method, host + url, **kwargs)
         except httpx2.HTTPError as e:
             unsure = ""
-            if method in ("PUT", "PATCH"):
+            if method in ("PUT", "PATCH") and not url.endswith("/diagnosisCommands"):
                 unsure = " The change may or may not have been made; check before trying again."
             raise ToolError(f"No answer from RUCKUS One ({type(e).__name__}).{unsure}") from None
 
@@ -224,6 +229,8 @@ class RuckusOne:
             raise ToolError(f"{method} {path} is not on this server's list of allowed requests.")
         if path.endswith("/systemCommands") and body != REBOOT:
             raise ToolError("Reboot is the only AP command this server may send.")
+        if path.endswith("/diagnosisCommands") and body.get("type") not in ("PING", "TRACE_ROUTE"):
+            raise ToolError("Ping and traceroute are the only AP tests this server may run.")
         token = await self.sign_in(None)
         response = await self.send(method, path, **self.options(token, body))
         if response.status_code == 401:
@@ -796,6 +803,64 @@ async def list_alarms(
               "entityType", *ALARM_FIELDS[7:-1], *RELATED_NAMES]
     return {"severity_counts": count_by(matched, "severity"),
             **result(rows, complete, matched, fields, shown)}
+
+
+def test_target(target: str) -> str:
+    """Accept only a plain IP address or host name."""
+    target = target.strip()
+    try:
+        if "%" not in target:  # Python allows any text after an IPv6 address's %
+            return str(ipaddress.ip_address(target))
+    except ValueError:
+        pass
+    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    if len(target) <= 253 and re.fullmatch(rf"(?:{label}\.)+[A-Za-z]{{2,63}}", target):
+        return target.lower()
+    raise ToolError("target must be an IP address or a full host name, such as example.com.")
+
+
+async def run_test(serial_number: str, kind: str, target: str) -> dict[str, Any]:
+    host = test_target(target)
+    ap = await find_ap(serial_number)
+    name = ap.get("name") or serial_number
+    if not ap_online(ap):
+        raise ToolError(f"{name} has status {ap.get('status')}, so it can't run this test.")
+    path = f"/venues/{ap['venueId']}/aps/{ap['serialNumber']}/diagnosisCommands"
+    data = check(await r1.request(TESTS, "PATCH", path, {"type": kind, "targetHost": host}))
+    out: dict[str, Any] = {"from_ap": name, "target": host}
+    answer = data.get("response") if isinstance(data, dict) else None
+    text = answer.get("response") if isinstance(answer, dict) else answer
+    if text:
+        return {**out, "output": text}
+    request_id = data.get("requestId") if isinstance(data, dict) else None
+    if request_id:
+        out["request_status"], out["error"] = await r1.wait_for(request_id)
+    return {**out, "result": "RUCKUS One accepted the test but returned no output."}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def ping_from_ap(serial_number: str, target: str) -> dict[str, Any]:
+    """Ping an address from an access point, to check what the AP itself can reach.
+
+    Useful targets are the AP's gateway, its DNS server, an internet address, or a connected
+    client. Many phones and computers ignore pings, so no reply does not prove a fault.
+
+    Args:
+        serial_number: serialNumber in list_aps. The AP must be online.
+        target: IP address or full host name
+    """
+    return await run_test(serial_number, "PING", target)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def traceroute_from_ap(serial_number: str, target: str) -> dict[str, Any]:
+    """Trace the network path from an access point to an address. It can take a minute.
+
+    Args:
+        serial_number: serialNumber in list_aps. The AP must be online.
+        target: IP address or full host name
+    """
+    return await run_test(serial_number, "TRACE_ROUTE", target)
 
 
 def network_path(network_id: str) -> str:

@@ -18,6 +18,7 @@ This is an unofficial project. It is not affiliated with or supported by Ruckus 
 | `list_wifi_networks`, `get_wifi_network` | Wi-Fi networks and their settings |
 | `list_events` | What happened to clients, APs, switches and Wi-Fi networks, up to 90 days back |
 | `list_alarms` | Active or cleared alarms |
+| `ping_from_ap`, `traceroute_from_ap` | Tests run by an AP toward an address you give |
 | `reboot_ap` | **Change:** reboots one AP |
 | `update_wifi_network` | **Change:** name, SSID, description, on/off, VLAN, password, hidden SSID, client isolation, client limit |
 | `set_switch_port` | **Change:** name, on/off, PoE, untagged and tagged VLANs, speed |
@@ -91,7 +92,8 @@ It can't create or delete anything.
 
 Ask something like "why did my laptop drop off Wi-Fi this morning?" The model can check the
 client's connects, disconnects and failed sign-ins with `list_events`, then the AP's events and
-alarms for the same time.
+alarms for the same time. `ping_from_ap` and `traceroute_from_ap` show what the AP itself can
+reach, such as its gateway or DNS server.
 
 RUCKUS One's public API has no lookup for **AI incidents**, so this server can't list them. See
 them in the dashboard under AI Assurance, or have RUCKUS One send them to a
@@ -100,7 +102,8 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
 ## Security
 
 - **Limited requests:** apart from signing in, the server can only send the requests listed in
-  `READS` and `WRITABLE` in `ruckus_one.py`. The only AP command it sends is a reboot.
+  `READS`, `WRITABLE` and `TESTS` in `ruckus_one.py`. The only AP commands it sends are reboot,
+  ping and traceroute.
 - **Data goes to your MCP client:** results include device names, MAC and IP addresses, serial
   numbers, usernames and venue addresses, and the client passes them to its AI model.
   Passwords and passphrases in results are hidden, but a new Wi-Fi password that you ask it to
@@ -113,7 +116,8 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
 - **On a live tenant (North America):** sign-in; lookups of venues, APs, wireless clients,
   Wi-Fi networks, client, AP and network events, and active alarms; changing a Wi-Fi network's description; and rebooting an AP.
 - **Only against a simulated RUCKUS One:** everything about switches (including their events and
-  alarms), failed client connections, cleared alarms, and the other Wi-Fi network settings.
+  alarms), failed client connections, cleared alarms, ping and traceroute from an AP, and the
+  other Wi-Fi network settings.
 - **Not tested:** the Europe and Asia regions.
 
 ## License
