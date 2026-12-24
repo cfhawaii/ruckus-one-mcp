@@ -7,6 +7,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import httpx2
 from mcp.server import MCPServer
@@ -29,9 +30,11 @@ logging.getLogger("httpcore2").setLevel(logging.WARNING)
 # Constants
 REGIONS = {"na": "ruckus.cloud", "eu": "eu.ruckus.cloud", "asia": "asia.ruckus.cloud"}
 V1 = "application/vnd.ruckus.v1+json"  # v1 is the version Ruckus promises to keep
+V1_1 = "application/vnd.ruckus.v1.1+json"  # firmware by switch model needs this one
 PAGE_SIZE = 500
 MAX_PAGES = 20
 ACTIVITY_WAIT = 60  # seconds to wait for RUCKUS One to finish a change
+ACTIVITY_APPEARS = 15  # seconds until a change that can be followed should be listed
 READ_ONLY = ToolAnnotations(read_only_hint=True)
 WRITES = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False)
 
@@ -50,12 +53,20 @@ READS = [
     ("GET", re.compile(rf"/venues/{ID}/switches/{ID}/portSettings")),
     ("GET", re.compile(rf"/activities/{ID}")),
     ("POST", re.compile(r"/(events|alarms)(/metas)?/query")),
+    ("GET", re.compile(r"/switchFirmwares/versions/(default|release)")),
+    ("POST", re.compile(r"/switchFirmwares/schedules(/switches)?/query")),
+    ("GET", re.compile(rf"/venues/{ID}/switches/{ID}/configBackups")),
 ]
-# Changes. Nothing here can create or delete anything:
+# Changes. The only things these can create are switch backups and firmware upgrades, and the
+# DELETE only cancels a planned upgrade:
 WRITABLE = [
     ("PATCH", re.compile(rf"/venues/{ID}/aps/{ID}/systemCommands")),
     ("PUT", re.compile(rf"/wifiNetworks/{ID}")),
     ("PUT", re.compile(rf"/venues/{ID}/switches/{ID}/portSettings")),
+    ("POST", re.compile(rf"/venues/{ID}/switches/{ID}/configBackups")),
+    ("POST", re.compile(rf"/venues/{ID}/switchFirmwares/schedules")),  # upgrade now
+    ("PUT", re.compile(rf"/venues/{ID}/switchFirmwares/schedules")),  # upgrade later
+    ("DELETE", re.compile(rf"/venues/{ID}/switchFirmwares/schedules")),
 ]
 # Tests that an AP runs. They send a little traffic but change nothing:
 TESTS = [("PATCH", re.compile(rf"/venues/{ID}/aps/{ID}/diagnosisCommands"))]
@@ -135,6 +146,12 @@ PORT_SETTINGS = [
     "switchPortProfileId", "portSecurity", "portSecurityMaxEntries", "switchMacAcl",
     "poeScheduler",
 ]
+# A backup's "config" holds password hashes and keys, so it is never returned
+BACKUP_FIELDS = ["id", "name", "createdDate", "backupType", "status", "firmwareVersionAtBackup"]
+TimeSlot = Literal[
+    "00:00-02:00", "02:00-04:00", "04:00-06:00", "06:00-08:00", "08:00-10:00", "10:00-12:00",
+    "12:00-14:00", "14:00-16:00", "16:00-18:00", "18:00-20:00", "20:00-22:00", "22:00-00:00",
+]
 PortSpeed = Literal[
     "AUTO", "TEN_M_FULL", "TEN_M_HALF", "ONE_HUNDRED_M_FULL", "ONE_HUNDRED_M_HALF",
     "ONE_G_FULL", "ONE_G_FULL_MASTER", "ONE_G_FULL_SLAVE", "TWO_POINT_FIVE_G_FULL",
@@ -173,7 +190,10 @@ class RuckusOne:
             return await self.http.request(method, host + url, **kwargs)
         except httpx2.HTTPError as e:
             unsure = ""
-            if method in ("PUT", "PATCH") and not url.endswith("/diagnosisCommands"):
+            changing = method in ("PUT", "PATCH", "DELETE") or (
+                method == "POST" and url.endswith(("/configBackups", "/switchFirmwares/schedules"))
+            )
+            if changing and not url.endswith("/diagnosisCommands"):
                 unsure = " The change may or may not have been made; check before trying again."
             raise ToolError(f"No answer from RUCKUS One ({type(e).__name__}).{unsure}") from None
 
@@ -231,19 +251,24 @@ class RuckusOne:
             raise ToolError("Reboot is the only AP command this server may send.")
         if path.endswith("/diagnosisCommands") and body.get("type") not in ("PING", "TRACE_ROUTE"):
             raise ToolError("Ping and traceroute are the only AP tests this server may run.")
+        if path.endswith("/switchFirmwares/schedules") and len(body.get("switchIds") or []) != 1:
+            # Without switchIds, RUCKUS One would upgrade every switch in the venue
+            raise ToolError("A firmware request must name exactly one switch.")
+        firmware = "/switchFirmwares/" in path and method != "DELETE"
+        media = V1_1 if firmware else V1
         token = await self.sign_in(None)
-        response = await self.send(method, path, **self.options(token, body))
+        response = await self.send(method, path, **self.options(token, body, media))
         if response.status_code == 401:
             token = await self.sign_in(token)
-            response = await self.send(method, path, **self.options(token, body))
+            response = await self.send(method, path, **self.options(token, body, media))
         return response
 
     @staticmethod
-    def options(token: str, body: Any) -> dict[str, Any]:
-        headers = {"Authorization": f"Bearer {token}", "Accept": V1}
+    def options(token: str, body: Any, media: str = V1) -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {token}", "Accept": media}
         if body is None:
             return {"headers": headers}
-        return {"headers": headers | {"Content-Type": V1}, "json": body}
+        return {"headers": headers | {"Content-Type": media}, "json": body}
 
     async def read(self, method: str, path: str, body: Any = None) -> Any:
         # The events service answers 500 now and then when it is busy
@@ -273,6 +298,9 @@ class RuckusOne:
             if not isinstance(data, dict):
                 raise ToolError("RUCKUS One's answer was not in the expected format.")
             batch = data.get("data") or []
+            for row in batch:
+                if "timezone" in row:  # asked for as timeZone, but answered as timezone
+                    row["timeZone"] = row.pop("timezone")
             rows += batch
             total = data.get("totalCount")
             if total is None and path.startswith(("/events/", "/alarms/")):
@@ -286,7 +314,8 @@ class RuckusOne:
 
     async def wait_for(self, request_id: str) -> tuple[str, str | None]:
         """Follow a change until RUCKUS One finishes it. Returns its status and any error."""
-        deadline = time.monotonic() + ACTIVITY_WAIT
+        started = time.monotonic()
+        deadline = started + ACTIVITY_WAIT
         status, error = "UNKNOWN", None
         while time.monotonic() < deadline:
             await asyncio.sleep(2)
@@ -294,6 +323,8 @@ class RuckusOne:
                 data = await self.read("GET", f"/activities/{request_id}")
             except ToolError as e:  # the activity can take a moment to appear
                 error = str(e)
+                if "HTTP 404" in error and time.monotonic() - started > ACTIVITY_APPEARS:
+                    return "UNKNOWN", None  # switch backups and upgrades never get one
                 continue
             status, error = str(data.get("status") or "UNKNOWN"), None
             if status not in ("PENDING", "INPROGRESS", "UNKNOWN"):
@@ -584,6 +615,128 @@ async def get_switch(switch_id: str) -> dict[str, Any]:
         switch_id: The switch's id (id in list_switches)
     """
     return tidy(await find_switch(switch_id), SWITCH_DETAIL_FIELDS)
+
+
+def model_group(model: str) -> str:
+    """The group RUCKUS One releases firmware for, such as ICX71 for an ICX7150-C10ZP."""
+    group = model.upper()[:5]
+    return group if group in ("ICX71", "ICX81", "ICX82") else "ICX7X"
+
+
+def version_key(version: Any) -> tuple[int, str, int] | None:
+    """Make versions such as 10010g_cd11_rc214 or 10010h05_rc202 comparable."""
+    found = re.fullmatch(
+        r"(?:[A-Z]{3,})?(\d{4,})([a-z]*)(\d{2})?(?:_cd(\d+))?(?:_(?:rc|b)\d+)?(?:\.bin)?",
+        str(version or ""),
+    )
+    return (int(found[1]), found[2], int(found[3] or found[4] or 0)) if found else None
+
+
+def newer(version: Any, than: Any) -> bool | None:
+    a, b = version_key(version), version_key(than)
+    return a > b if a and b else None
+
+
+async def firmware_offers() -> dict[str, dict[str, Any]]:
+    """By model group: the recommended version, special cases and every version on offer."""
+    offers: dict[str, dict[str, Any]] = {}
+    for kind in ("default", "release"):
+        for row in await r1.read("GET", f"/switchFirmwares/versions/{kind}") or []:
+            offer = offers.setdefault(str(row.get("modelGroup")), {"available": []})
+            ids = [v["id"] for v in row.get("versions") or [] if v.get("id")]
+            if kind == "default":
+                offer["recommended"] = ids[0] if ids else None
+                offer["special"] = row.get("specialModel") or {}
+            offer["available"] += [i for i in ids if i not in offer["available"]]
+    return offers
+
+
+def recommended_for(switch: dict[str, Any], offers: dict[str, dict[str, Any]]) -> str | None:
+    offer = offers.get(model_group(str(switch.get("model") or "")), {})
+    special = offer.get("special") or {}
+    wanted = str(special.get("model") or "").replace("_", "-").upper()
+    models = [switch.get("model"), *(switch.get("stackMemberModels") or [])]
+    if wanted and any(str(m or "").upper().startswith(wanted) for m in models):
+        return special.get("version")
+    return offer.get("recommended")
+
+
+async def firmware_rows() -> list[dict[str, Any]]:
+    rows = await r1.read("POST", "/switchFirmwares/schedules/switches/query", {})
+    if not isinstance(rows, list):
+        raise ToolError("RUCKUS One's answer was not in the expected format.")
+    return rows
+
+
+async def find_firmware(switch_id: str) -> dict[str, Any]:
+    wanted = switch_id.strip().upper()
+    found = [r for r in await firmware_rows() if str(r.get("switchId") or "").upper() == wanted]
+    if len(found) != 1:
+        raise ToolError(f"No switch has id {switch_id}. Use id from list_switches.")
+    return found[0]
+
+
+def planned_upgrade(row: dict[str, Any]) -> dict[str, Any] | None:
+    plan = row.get("switchNextSchedule") or row.get("venueNextSchedule")
+    if not plan:
+        return None
+    group = model_group(str(row.get("model") or ""))
+    versions = [
+        v.get("version") for v in plan.get("supportModelGroupVersions") or []
+        if v.get("modelGroup") == group
+    ]
+    slot = plan.get("timeSlot") or {}
+    return {
+        "start": slot.get("startDateTime"), "end": slot.get("endDateTime"),
+        "version": plan.get("version") or (versions[0] if versions else None),
+        "set_for": "this switch" if row.get("switchNextSchedule") else "the whole venue",
+    }
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_switch_firmware(search: str | None = None, limit: int = 100) -> dict[str, Any]:
+    """List each switch's firmware, the version RUCKUS recommends for it, and planned upgrades.
+
+    Use it to see what needs an upgrade, and to follow one that is running.
+
+    Args:
+        search: Text to find in any returned field, such as a switch name, model or venue
+        limit: Most switches to return; "matched" always gives the full number
+    """
+    rows = await firmware_rows()
+    offers = await firmware_offers()
+    for row in rows:
+        row["recommendedFirmware"] = recommended_for(row, offers)
+        row["updateAvailable"] = newer(row["recommendedFirmware"], row.get("currentFirmware"))
+        row["plannedUpgrade"] = planned_upgrade(row)
+        row["otherVersions"] = [
+            v for v in offers.get(model_group(str(row.get("model") or "")), {}).get("available", [])
+            if v != row["recommendedFirmware"]
+        ]
+    fields = ["switchName", "switchId", "model", "venueName", "switchStatus", "currentFirmware",
+              "recommendedFirmware", "updateAvailable", "otherVersions", "fwStatus",
+              "plannedUpgrade"]
+    return result(rows, True, [r for r in rows if matches(r, search)], fields, limit)
+
+
+async def backups_of(switch: dict[str, Any]) -> list[dict[str, Any]]:
+    path = f"/venues/{switch['venueId']}/switches/{switch['id']}/configBackups"
+    rows = await r1.read("GET", path) or []
+    rows.sort(key=lambda r: str(r.get("createdDate") or ""), reverse=True)
+    return [tidy(r, BACKUP_FIELDS) for r in rows]
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_switch_backups(switch_id: str) -> dict[str, Any]:
+    """List the configuration backups RUCKUS One holds for one switch, newest first.
+
+    The configurations themselves are not returned, because they contain password hashes.
+
+    Args:
+        switch_id: The switch's id (id in list_switches)
+    """
+    switch = await find_switch(switch_id)
+    return {"switch": switch.get("name"), "backups": await backups_of(switch)}
 
 
 def on_switch(port: dict[str, Any], switch: dict[str, Any]) -> bool:
@@ -1116,6 +1269,232 @@ async def set_switch_port(
     return await apply_change(
         target, path, body, before, expected, read_back, confirm, warnings
     )
+
+
+@mcp.tool(annotations=WRITES)
+async def back_up_switch(
+    switch_id: str, name: str | None = None, confirm: bool = False
+) -> dict[str, Any]:
+    """Save a backup of one switch's configuration in RUCKUS One. The switch keeps running.
+
+    Args:
+        switch_id: The switch's id (id in list_switches)
+        name: Name for the backup; left out, it gets the current date and time
+        confirm: Leave false for a preview. Set true to make the backup, only after the user
+            approved it.
+    """
+    switch = await find_switch(switch_id)
+    name = (name or f"Backup-{datetime.now():%Y%m%d-%H%M%S}").strip()
+    if not re.fullmatch(r"[\w][\w .:-]{1,63}", name):
+        raise ToolError("name must be 2 to 64 letters, digits, spaces or . : _ -")
+    if not switch_online(switch):
+        raise ToolError(f"The switch is {switch.get('deviceStatus')}, so it can't be backed up.")
+    before = await backups_of(switch)
+    if any(b.get("name") == name for b in before):
+        raise ToolError(f"This switch already has a backup named {name}.")
+    out: dict[str, Any] = {
+        "target": tidy(switch, ["name", "id", "model", "venueName"]), "backup_name": name,
+    }
+    if not confirm:
+        return {"result": "PREVIEW ONLY. No backup was made.", **out}
+    path = f"/venues/{switch['venueId']}/switches/{switch['id']}/configBackups"
+    request_id = await r1.write("POST", path, {"name": name})
+    if request_id:
+        out["request_status"], error = await r1.wait_for(request_id)
+        if error:
+            out["error"] = error
+    known = {b.get("id") for b in before}
+    made = next((b for b in await backups_of(switch) if b.get("id") not in known), None)
+    if made:
+        out["backup"] = made
+    if made and str(made.get("status")).upper() == "SUCCESS":
+        return {"result": "Backed up.", **out}
+    return {"result": "The backup is not confirmed yet. Check list_switch_backups.", **out}
+
+
+def slot_start(date: str, time_slot: str, zone: str | None) -> datetime:
+    try:
+        start = datetime.strptime(f"{date} {time_slot[:5]}", "%Y-%m-%d %H:%M")
+    except ValueError:
+        raise ToolError("date must look like 2027-01-31.") from None
+    try:
+        start = start.replace(tzinfo=ZoneInfo(str(zone)))
+    except (ValueError, OSError, LookupError):
+        raise ToolError(
+            "RUCKUS One did not give this venue's time zone, so the upgrade can't be scheduled "
+            "here. Schedule it in the dashboard."
+        ) from None
+    if start <= datetime.now(timezone.utc):
+        raise ToolError("That time slot has already started. Pick a later one.")
+    return start
+
+
+@mcp.tool(annotations=WRITES)
+async def upgrade_switch_firmware(
+    switch_id: str,
+    version: str | None = None,
+    date: str | None = None,
+    time_slot: TimeSlot | None = None,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """Upgrade the firmware of one switch, now or in a later time slot. The switch restarts.
+
+    Everything connected through the switch loses its connection during the restart, and
+    devices it powers, such as APs, restart too. They can stay off for about 10 minutes after the
+    switch is back, while it updates its PoE firmware. For a few minutes after the restart,
+    RUCKUS One can still show old port and PoE readings. An upgrade that has begun can't be
+    cancelled.
+    RUCKUS One backs up the switch first and stops if that fails. Downgrades are refused.
+
+    Args:
+        switch_id: The switch's id (id in list_switches)
+        version: Version to install, from list_switch_firmware. Left out, it is the version
+            RUCKUS recommends for this model.
+        date: Day for a later upgrade, such as 2027-01-31. Leave out date and time_slot to
+            upgrade now.
+        time_slot: Two-hour slot on that day, in the venue's own time zone
+        confirm: Leave false for a preview with the versions and what will lose its connection.
+            Set true to start or schedule the upgrade, only after the user approved that preview.
+    """
+    if bool(date) != bool(time_slot):
+        raise ToolError("Give both date and time_slot to schedule, or neither to upgrade now.")
+    row = await find_firmware(switch_id)
+    switch = await find_switch(switch_id)
+    offers = await firmware_offers()
+    group = model_group(str(row.get("model") or ""))
+    recommended = recommended_for(row, offers)
+    wanted = (version or recommended or "").strip()
+    offered = offers.get(group, {}).get("available", [])
+    if not wanted or wanted not in [*offered, recommended]:
+        raise ToolError(
+            f"RUCKUS One does not offer {wanted or 'any version'} for this model. It offers: "
+            f"{', '.join(offered) or 'nothing'}."
+        )
+    current = row.get("currentFirmware") or switch.get("firmwareVersion")
+    target = {
+        "switch": row.get("switchName"), "id": row["switchId"], "model": row.get("model"),
+        "venueName": row.get("venueName"), "status": row.get("switchStatus"),
+    }
+    out: dict[str, Any] = {
+        "target": target, "from": current, "to": wanted, "recommended": wanted == recommended,
+    }
+    is_newer = newer(wanted, current)
+    if is_newer is None:
+        raise ToolError(f"Can't tell whether {wanted} is newer than {current}. Use the dashboard.")
+    if version_key(wanted) == version_key(current):
+        return {"result": "Nothing to upgrade: the switch already runs this version.", **out}
+    if not is_newer:
+        raise ToolError(f"{wanted} is older than {current}, and this server only upgrades.")
+    if row.get("switchStatus") != "ONLINE":
+        raise ToolError(f"The switch is {row.get('switchStatus')}; it must be ONLINE to upgrade.")
+    if row.get("connectedViaIpv6") and version_key(wanted) < (10010, "h", 5):
+        raise ToolError(
+            f"The switch reaches RUCKUS One over IPv6, which {wanted} does not support. It "
+            "would lose its connection."
+        )
+    venue_rows = await r1.read("POST", "/switchFirmwares/schedules/query", {})
+    venue = next((v for v in venue_rows or [] if v.get("venueId") == row["venueId"]), {})
+    if venue.get("manualOverride"):
+        raise ToolError("Firmware management by RUCKUS One is turned off for this venue.")
+
+    out["when"] = "now"
+    if date and time_slot:
+        sites, _ = await r1.query("/venues/query", ["id", "timeZone"])
+        zone = next((s.get("timeZone") for s in sites if s.get("id") == row["venueId"]), None)
+        slot_start(date, time_slot, zone)
+        out["when"] = f"{date} {time_slot} ({zone})"
+    warnings = [
+        "The switch restarts, and everything connected through it loses its connection until "
+        "it is back.",
+    ]
+    ports, _ = await r1.query("/venues/switches/switchPorts/query", PORT_FIELDS)
+    up = [
+        p for p in ports
+        if on_switch(p, switch) and str(p.get("status") or "").lower() == "up"
+    ]
+    out["ports_in_use"] = [
+        tidy(p, ["portIdentifier", "name", "neighborName", "poeUsed", "cloudPort"]) for p in up
+    ]
+
+    def watts(port: dict[str, Any]) -> float:
+        try:
+            return float(port.get("poeUsed") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    powered = [
+        f"{p.get('neighborName') or 'a device'} (port {p.get('portIdentifier')})"
+        for p in up if watts(p) > 0
+    ]
+    if powered:
+        warnings.append(
+            f"These get their power from the switch and restart too: {', '.join(powered)}. The "
+            "switch may also update its PoE firmware after it is back. They stay off until that "
+            "is done, about 10 minutes more. Don't cut the switch's power meanwhile."
+        )
+    if version_key(wanted)[0] != version_key(current)[0]:
+        warnings.append("This moves to another release line; read its release notes first.")
+    if wanted != recommended:
+        warnings.append(f"RUCKUS recommends {recommended} for this model. Check the release "
+                        "notes for model limits.")
+    plan = planned_upgrade(row)
+    if plan:
+        out["already_planned"] = plan
+        warnings.append("An upgrade is already planned; see already_planned.")
+    out["warnings"] = warnings
+    if not confirm:
+        return {"result": "PREVIEW ONLY. No upgrade was started or scheduled.", **out}
+
+    path = f"/venues/{row['venueId']}/switchFirmwares/schedules"
+    body: dict[str, Any] = {
+        "switchIds": [row["switchId"]], "versions": [{"modelGroup": group, "version": wanted}],
+    }
+    if date:
+        body |= {"date": date, "time": time_slot, "preDownload": False}
+    request_id = await r1.write("PUT" if date else "POST", path, body)
+    if request_id:
+        out["request_status"], error = await r1.wait_for(request_id)
+        if out["request_status"] in ("FAIL", "CANCELLED", "PARTIAL_SUCCESS"):
+            return {"result": "RUCKUS One reported a problem with the upgrade.", "error": error,
+                    **out}
+    if not date:
+        return {"result": "RUCKUS One accepted the upgrade. Follow it with list_switch_firmware; "
+                          "it is done when currentFirmware shows the new version.", **out}
+    out.pop("already_planned", None)
+    plan = planned_upgrade(await find_firmware(switch_id))
+    if plan:
+        return {"result": "Scheduled.", "planned": plan, **out}
+    return {"result": "RUCKUS One accepted the schedule but does not show it yet. Check "
+                      "list_switch_firmware.", **out}
+
+
+@mcp.tool(annotations=WRITES)
+async def cancel_switch_upgrade(switch_id: str, confirm: bool = False) -> dict[str, Any]:
+    """Cancel the planned firmware upgrade of one switch. It can't stop one that has begun.
+
+    Args:
+        switch_id: The switch's id (id in list_switches)
+        confirm: Leave false to see the planned upgrade. Set true to cancel it, only after the
+            user approved that.
+    """
+    row = await find_firmware(switch_id)
+    plan = planned_upgrade(row)
+    out: dict[str, Any] = {"target": tidy(row, ["switchName", "switchId", "model", "venueName"])}
+    if not plan:
+        return {"result": "Nothing to cancel: no upgrade is planned for this switch.", **out}
+    out["planned"] = plan
+    if not confirm:
+        return {"result": "PREVIEW ONLY. Nothing was cancelled.", **out}
+    path = f"/venues/{row['venueId']}/switchFirmwares/schedules"
+    request_id = await r1.write("DELETE", path, {"switchIds": [row["switchId"]]})
+    if request_id:
+        out["request_status"], error = await r1.wait_for(request_id)
+        if error:
+            out["error"] = error
+    if planned_upgrade(await find_firmware(switch_id)):
+        return {"result": "RUCKUS One still shows a planned upgrade. Check "
+                          "list_switch_firmware.", **out}
+    return {"result": "Cancelled.", **out}
 
 
 if __name__ == "__main__":

@@ -2,7 +2,8 @@
 
 An [MCP](https://modelcontextprotocol.io) server for RUCKUS One, Ruckus's cloud network
 management. It lets Claude and other MCP clients look up venues, APs, switches, clients and
-Wi-Fi networks, reboot APs, and change Wi-Fi network and switch port settings.
+Wi-Fi networks, reboot APs, upgrade switch firmware, and change Wi-Fi network and switch port
+settings.
 
 This is an unofficial project. It is not affiliated with or supported by Ruckus Networks.
 
@@ -14,6 +15,8 @@ This is an unofficial project. It is not affiliated with or supported by Ruckus 
 | `list_aps`, `get_ap` | APs with status, venue, address and client count; radios and LAN ports |
 | `list_switches`, `get_switch` | ICX switches with status, venue and details |
 | `list_switch_ports`, `get_switch_port` | Ports with link, VLANs, PoE and neighbor; port settings |
+| `list_switch_firmware` | Each switch's firmware, the version RUCKUS recommends and planned upgrades |
+| `list_switch_backups` | The configuration backups RUCKUS One holds for a switch |
 | `list_clients` | Clients: `wireless` or `switch` |
 | `list_wifi_networks`, `get_wifi_network` | Wi-Fi networks and their settings |
 | `list_events` | What happened to clients, APs, switches and Wi-Fi networks, up to 90 days back |
@@ -22,8 +25,11 @@ This is an unofficial project. It is not affiliated with or supported by Ruckus 
 | `reboot_ap` | **Change:** reboots one AP |
 | `update_wifi_network` | **Change:** name, SSID, description, on/off, VLAN, password, hidden SSID, client isolation, client limit |
 | `set_switch_port` | **Change:** name, on/off, PoE, untagged and tagged VLANs, speed |
+| `back_up_switch` | **Change:** saves a backup of one switch's configuration |
+| `upgrade_switch_firmware` | **Change:** upgrades one switch, now or in a later time slot |
+| `cancel_switch_upgrade` | **Change:** cancels a planned upgrade of one switch |
 
-It can't create or delete anything.
+Apart from backups and upgrades, it can't create anything, and it can't delete anything.
 
 ## Requirements
 
@@ -83,10 +89,22 @@ It can't create or delete anything.
 - With it, the tool sends the change. For Wi-Fi networks and ports, it then waits up to a minute
   for RUCKUS One to finish, reads the settings back and reports anything that differs.
 - **`confirm` is not a lock:** the AI model sets it. Keep your client's approval prompt on for
-  `reboot_ap`, `update_wifi_network` and `set_switch_port`.
+  every tool marked **Change** above.
 - A Wi-Fi network edit applies in every venue that uses the network. It is refused if RUCKUS One
   doesn't return the current password, because sending the settings back could erase it.
 - After a reboot, RUCKUS One can take several minutes to show the AP's new state.
+
+## Upgrading a switch
+
+- The preview shows the current and new versions and which ports are in use. The switch
+  restarts, so everything connected through it goes offline, and devices it powers restart too.
+- After the restart, the switch may update its PoE firmware too. Until that is done, about 10
+  minutes in our test, it powers no devices. Leave the switch powered on.
+- Each request is for one switch, never a whole venue. Downgrades are refused.
+- RUCKUS One backs up the configuration before it upgrades, and stops if that fails.
+- To upgrade later, give a date and a two-hour slot in the venue's time zone. A planned upgrade
+  can be cancelled, but not one that has begun.
+- Restoring a backup is left to the dashboard.
 
 ## Troubleshooting a client
 
@@ -103,7 +121,9 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
 
 - **Limited requests:** apart from signing in, the server can only send the requests listed in
   `READS`, `WRITABLE` and `TESTS` in `ruckus_one.py`. The only AP commands it sends are reboot,
-  ping and traceroute.
+  ping and traceroute. Firmware requests must name exactly one switch.
+- **Switch backups:** the server lists them but leaves out their contents, which include password
+  hashes and keys.
 - **Data goes to your MCP client:** results include device names, MAC and IP addresses, serial
   numbers, usernames and venue addresses, and the client passes them to its AI model.
   Passwords and passphrases in results are hidden, but a new Wi-Fi password that you ask it to
@@ -113,11 +133,12 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
 
 ## What has been tested
 
-- **On a live tenant (North America):** sign-in; lookups of venues, APs, wireless clients,
-  Wi-Fi networks, client, AP and network events, and alarms; ping and traceroute from an AP; changing a Wi-Fi
-  network's description; and rebooting an AP.
-- **Only against a simulated RUCKUS One:** everything about switches (including their events and
-  alarms), failed client connections, and the other Wi-Fi network settings.
+- **On a live tenant (North America):** sign-in; lookups of venues, APs, wireless clients, Wi-Fi
+  networks, switches and their ports, firmware and backups, events and alarms; ping and
+  traceroute from an AP; changing a Wi-Fi network's description; rebooting an AP; backing up
+  a switch and upgrading its firmware (an ICX 7150-C10ZP); and previews of switch port changes.
+- **Only against a simulated RUCKUS One:** making switch port changes, scheduling or cancelling an
+  upgrade, failed client connections, and the other Wi-Fi network settings.
 - **Not tested:** the Europe and Asia regions.
 
 ## License
