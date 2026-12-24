@@ -618,7 +618,7 @@ async def get_switch(switch_id: str) -> dict[str, Any]:
 
 
 def model_group(model: str) -> str:
-    """The group RUCKUS One releases firmware for, such as ICX71 for an ICX7150-C10ZP."""
+    """The group of switch models that RUCKUS One releases firmware for together."""
     group = model.upper()[:5]
     return group if group in ("ICX71", "ICX81", "ICX82") else "ICX7X"
 

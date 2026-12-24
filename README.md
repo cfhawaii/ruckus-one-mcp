@@ -136,7 +136,7 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
 - **On a live tenant (North America):** sign-in; lookups of venues, APs, wireless clients, Wi-Fi
   networks, switches and their ports, firmware and backups, events and alarms; ping and
   traceroute from an AP; changing a Wi-Fi network's description; rebooting an AP; backing up
-  a switch and upgrading its firmware (an ICX 7150-C10ZP); and previews of switch port changes.
+  a switch and upgrading its firmware; and previews of switch port changes.
 - **Only against a simulated RUCKUS One:** making switch port changes, scheduling or cancelling an
   upgrade, failed client connections, and the other Wi-Fi network settings.
 - **Not tested:** the Europe and Asia regions.
